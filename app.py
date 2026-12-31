@@ -77,10 +77,53 @@ def build_affiliate_link(search_query: str) -> str:
     return f"https://www.{AMAZON_DOMAIN}/s?k={encoded}&tag={AFFILIATE_TAG}"
 
 
+def is_youtube_url(url: str) -> bool:
+    return any(domain in url.lower() for domain in ["youtube.com", "youtu.be"])
+
+
+def normalize_youtube_url(url: str) -> str:
+    """Converts Shorts/youtu.be links and strips ?si=... tracking params into a clean watch URL."""
+    parsed = urllib.parse.urlparse(url)
+    path = parsed.path
+
+    if "/shorts/" in path:
+        video_id = path.split("/shorts/")[1].split("/")[0]
+        return f"https://www.youtube.com/watch?v={video_id}"
+    if "youtu.be" in parsed.netloc:
+        video_id = path.strip("/").split("/")[0]
+        return f"https://www.youtube.com/watch?v={video_id}"
+
+    qs = urllib.parse.parse_qs(parsed.query)
+    if "v" in qs:
+        return f"https://www.youtube.com/watch?v={qs['v'][0]}"
+    return url
+
+
 def clean_instagram_url(url: str) -> str:
     if "instagram.com" in url:
         url = url.split("?")[0]
     return url
+
+
+def build_prompt(caption: str, user_profile: str) -> str:
+    return f"""
+    You are a strict personal knowledge filter. Watch this video carefully—read ALL on-screen text,
+    menus, book covers, URLs, and listen to the audio. Ignore filler and background music.
+
+    Video Caption / Description:
+    {caption or "Not provided"}
+
+    User's Personal Goals & Filter Profile:
+    {user_profile}
+
+    Tasks:
+    1. Categorize into Main Category + Subcategory (2 layers).
+    2. Extract the exact instructions, steps, or suggestions (include exact names, URLs, book titles).
+    3. Critically validate the claims (flag hype, clickbait, or outdated advice).
+    4. Score 1-10 on Credibility, Actionability, Goal Alignment (against the user profile), and Effort-to-Impact.
+    5. Split actionable takeaways into recurring 'habits' vs 'one_time_tasks'.
+    6. Extract any physical/digital products mentioned (books, resistance bands, tools, etc.) for shopping links.
+    """
 
 
 def download_video_and_caption(url: str, temp_dir: str):
@@ -108,7 +151,24 @@ def download_video_and_caption(url: str, temp_dir: str):
         raise
 
 
-def analyze_video(filepath: str, caption: str, user_profile: str) -> VideoAnalysis:
+def analyze_youtube_url(url: str, user_profile: str) -> VideoAnalysis:
+    clean_url = normalize_youtube_url(url)
+    video_part = types.Part.from_uri(file_uri=clean_url, mime_type="video/mp4")
+    prompt = build_prompt("", user_profile)
+
+    response = client.models.generate_content(
+        model=MODEL_NAME,
+        contents=[video_part, prompt],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=VideoAnalysis,
+            temperature=0.2,
+        ),
+    )
+    return VideoAnalysis.model_validate_json(response.text)
+
+
+def analyze_video_file(filepath: str, caption: str, user_profile: str) -> VideoAnalysis:
     video_file = client.files.upload(file=filepath)
 
     while video_file.state.name == "PROCESSING":
@@ -118,24 +178,7 @@ def analyze_video(filepath: str, caption: str, user_profile: str) -> VideoAnalys
     if video_file.state.name == "FAILED":
         raise RuntimeError("Gemini video processing failed.")
 
-    prompt = f"""
-    You are a strict personal knowledge filter. Watch this video carefully—read ALL on-screen text,
-    menus, book covers, URLs, and listen to the audio. Ignore filler and background music.
-
-    Video Caption / Description:
-    {caption}
-
-    User's Personal Goals & Filter Profile:
-    {user_profile}
-
-    Tasks:
-    1. Categorize into Main Category + Subcategory (2 layers).
-    2. Extract the exact instructions, steps, or suggestions (include exact names, URLs, book titles).
-    3. Critically validate the claims (flag hype, clickbait, or outdated advice).
-    4. Score 1-10 on Credibility, Actionability, Goal Alignment (against the user profile), and Effort-to-Impact.
-    5. Split actionable takeaways into recurring 'habits' vs 'one_time_tasks'.
-    6. Extract any physical/digital products mentioned (books, resistance bands, tools, etc.) for shopping links.
-    """
+    prompt = build_prompt(caption, user_profile)
 
     try:
         response = client.models.generate_content(
@@ -244,16 +287,20 @@ if st.button("Process Videos", type="primary"):
         for url in urls:
             with st.status(f"Processing: {url}", expanded=True) as status:
                 try:
-                    with tempfile.TemporaryDirectory() as tmp:
-                        st.write("Downloading video & caption...")
-                        filepath, caption = download_video_and_caption(url, tmp)
+                    if is_youtube_url(url):
+                        st.write("Sending YouTube video directly to Gemini...")
+                        result = analyze_youtube_url(url, user_profile)
+                    else:
+                        with tempfile.TemporaryDirectory() as tmp:
+                            st.write("Downloading video & caption...")
+                            filepath, caption = download_video_and_caption(url, tmp)
 
-                        st.write("Analyzing frames, audio & validating claims...")
-                        result = analyze_video(filepath, caption, user_profile)
+                            st.write("Analyzing frames, audio & validating claims...")
+                            result = analyze_video_file(filepath, caption, user_profile)
 
-                        if save_to_sheet:
-                            st.write("Sending to your Google Sheet...")
-                            save_to_google_sheet(url, result, user_script_url)
+                    if save_to_sheet:
+                        st.write("Sending to your Google Sheet...")
+                        save_to_google_sheet(url, result, user_script_url)
 
                     status.update(label=f"Done: {result.main_category} > {result.subcategory}", state="complete")
 
